@@ -1,0 +1,17 @@
+{
+  "pairs": [
+    { "name": "XAUUSD (GC=F futures)", "symbol": "GC=F", "timeframe": "1h" },
+    { "name": "EURUSD", "symbol": "EURUSD=X", "timeframe": "1h" },
+    { "name": "XAUUSD (GC=F futures)", "symbol": "GC=F", "timeframe": "4h" },
+    { "name": "EURUSD", "symbol": "EURUSD=X", "timeframe": "4h" }
+  ],
+  "min_body_pct": 50,
+  "max_base": 6,
+  "base_inside": true,
+  "strict_baseless": false,
+  "signal_on": "close",
+  "max_age_bars": 300,
+  "alert_window_minutes": 55,
+  "resample_offset_hours": 1,
+  "timezone": "Asia/Kolkata"
+}
