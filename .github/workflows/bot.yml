@@ -1,0 +1,29 @@
+name: RBD DBR alert bot
+
+on:
+  schedule:
+    # 5 minutes past every hour (UTC). 1h candles close on the hour; 4h candles close at 01,05,09,13,17,21 UTC.
+    - cron: "5 * * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "run = normal check, test = send a test message, history = print recent signals (no Telegram)"
+        type: choice
+        default: run
+        options:
+          - run
+          - test
+          - history
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run bot
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          BOT_MODE: ${{ github.event.inputs.mode || 'run' }}
+        run: python3 bot.py --mode "$BOT_MODE"
