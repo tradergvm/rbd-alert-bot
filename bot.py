@@ -17,6 +17,7 @@ Usage:
   python3 bot.py --mode history   print signals of the last N candles (no Telegram) to compare with your chart
 """
 import argparse
+import bisect
 import json
 import os
 import sys
@@ -29,11 +30,14 @@ from zoneinfo import ZoneInfo
 
 LEG_CAP = 20  # safety cap on candles in one rally/drop leg (same as the Pine script)
 
-TF_SECONDS = {"15m": 900, "30m": 1800, "1h": 3600, "4h": 14400}
+TF_SECONDS = {"15m": 900, "30m": 1800, "45m": 2700, "1h": 3600, "4h": 14400}
+# smaller time frame whose CLOSE confirms a break early (same idea as the Pine script): 1h <- 15m, 4h <- 1h
+LOWER_TF = {"1h": ["15m"], "4h": ["45m", "1h"]}
 # timeframe -> (Yahoo interval, Yahoo range). 4h is built from 1h candles.
 YAHOO = {
-    "15m": ("15m", "30d"),
+    "15m": ("15m", "59d"),
     "30m": ("30m", "30d"),
+    "45m": ("15m", "59d"),  # built from 15m candles
     "1h": ("60m", "60d"),
     "4h": ("60m", "60d"),
 }
@@ -89,7 +93,7 @@ def completed_only(candles, tf_seconds, now):
 
 
 # ───────────────────────── signal engine (port of the Pine script) ─────────────────────────
-def scan(candles, p):
+def scan(candles, p, ltf=None, tf_sec=0, partial_last=False):
     """Replay candles in order and return every BUY/SELL signal. Mirrors the Pine logic bar by bar."""
     n = len(candles)
     O = [c["o"] for c in candles]
@@ -100,7 +104,9 @@ def scan(candles, p):
     max_base = p["max_base"]
     base_inside = p["base_inside"]
     strict_baseless = p["strict_baseless"]
-    signal_on = p["signal_on"]
+    signal_on = "close"  # a signal always needs a candle BODY CLOSE beyond the line (wick touches never trigger)
+    use_own = bool(p.get("use_own_close", True))
+    wait_bars = int(p.get("wait_bars", 3))
     max_age = p["max_age_bars"]
 
     def body(i):
@@ -114,6 +120,24 @@ def scan(candles, p):
     zones = []
     signals = []
     first = 2 * LEG_CAP + max_base + 3
+    # ltf = list of (closed smaller-time-frame candles, their length in seconds); any one of them closing beyond the line counts
+    use_ltf = bool(p.get("use_ltf", True)) and bool(ltf) and tf_sec > 0
+    ltf_t = [[x["t"] for x in src] for src, _ in ltf] if use_ltf else []
+
+    def first_ltf_close(t, side, level):
+        """First closed smaller-time-frame candle inside host candle t that closed beyond the level -> its close time."""
+        start = candles[t]["t"]
+        best = None
+        for si, (src, src_sec) in enumerate(ltf):
+            i = bisect.bisect_left(ltf_t[si], start)
+            while i < len(src) and src[i]["t"] < start + tf_sec:
+                c = src[i]["c"]
+                if (side == 1 and c > level) or (side == 2 and c < level):
+                    tc = src[i]["t"] + src_sec
+                    best = tc if best is None else min(best, tc)
+                    break
+                i += 1
+        return best
 
     for t in range(n):
         # 1) watch existing zones
@@ -121,30 +145,40 @@ def scan(candles, p):
             done = False
             if t - z["born"] > max_age:
                 done = True
+            elif z["wicked"] and t - z["wick_idx"] >= wait_bars:
+                done = True  # the wick crossed the line more than wait_bars candles ago and no body closed beyond it: no signal any more
             elif z["side"] == 1:  # supply -> BUY above the base high
                 wick = H[t] > z["level"]
-                close_break = C[t] > z["level"]
+                host_closed = not (partial_last and t == n - 1)
+                close_break = use_own and host_closed and C[t] > z["level"]
                 if wick and not z["wicked"]:
                     z["wicked"] = True
                     z["wick_idx"] = t
-                if (signal_on == "close" and close_break) or (signal_on == "wick" and wick):
+                early = first_ltf_close(t, 1, z["level"]) if (use_ltf and signal_on == "close") else None
+                if (close_break or early):
+                    times = [x for x in (early, candles[t]["t"] + tf_sec if close_break else None) if x]
                     signals.append({"side": "BUY", "idx": t, "level": z["level"],
-                                    "level_idx": z["level_idx"], "wick_idx": z["wick_idx"]})
+                                    "level_idx": z["level_idx"], "wick_idx": z["wick_idx"],
+                                    "time": min(times) if times else candles[t]["t"] + tf_sec})
                     done = True
             else:  # demand -> SELL below the base low
                 wick = L[t] < z["level"]
-                close_break = C[t] < z["level"]
+                host_closed = not (partial_last and t == n - 1)
+                close_break = use_own and host_closed and C[t] < z["level"]
                 if wick and not z["wicked"]:
                     z["wicked"] = True
                     z["wick_idx"] = t
-                if (signal_on == "close" and close_break) or (signal_on == "wick" and wick):
+                early = first_ltf_close(t, 2, z["level"]) if (use_ltf and signal_on == "close") else None
+                if (close_break or early):
+                    times = [x for x in (early, candles[t]["t"] + tf_sec if close_break else None) if x]
                     signals.append({"side": "SELL", "idx": t, "level": z["level"],
-                                    "level_idx": z["level_idx"], "wick_idx": z["wick_idx"]})
+                                    "level_idx": z["level_idx"], "wick_idx": z["wick_idx"],
+                                    "time": min(times) if times else candles[t]["t"] + tf_sec})
                     done = True
             if done:
                 zones.remove(z)
 
-        if t <= first:
+        if t <= first or (partial_last and t == n - 1):
             continue
 
         # 2) new SUPPLY zone: rally leg - base - drop leg (current candle is a drop candle)
@@ -257,26 +291,19 @@ def scan(candles, p):
 
 
 # ───────────────────────── alerts ─────────────────────────
-def pick_alerts(signals, candles, tf_seconds, now, window_seconds):
-    """Only the signal on the latest closed candle, and only if that candle closed recently."""
-    if not candles:
-        return []
-    last = len(candles) - 1
-    bar_end = candles[last]["t"] + tf_seconds
-    if now - bar_end > window_seconds:
-        return []
-    return merge_same_side([s for s in signals if s["idx"] == last])
-
-
-def merge_same_side(sigs):
-    """One candle can break several zones. Merge them into one BUY and/or one SELL carrying all the levels."""
-    merged = []
-    for side in ("BUY", "SELL"):
-        group = [s for s in sigs if s["side"] == side]
-        if group:
-            levels = sorted({s["level"] for s in group})
-            merged.append({"side": side, "idx": group[0]["idx"], "level": levels[0], "levels": levels})
-    return merged
+def pick_alerts(signals, now, lookback_seconds, sent, name, tf):
+    """Signals confirmed within the lookback window that were not sent before (sent = dict key -> time)."""
+    fresh = []
+    for s in signals:
+        if now - s["time"] > lookback_seconds or s["time"] > now + 60:
+            continue
+        key = "%s|%s|%s|%s|%s" % (name, tf, s["side"], round(s["level"], 5), s["time"])
+        if key in sent:
+            continue
+        s = dict(s)
+        s["key"] = key
+        fresh.append(s)
+    return fresh
 
 
 def fmt_price(x):
@@ -287,18 +314,13 @@ def fmt_time(epoch, tz):
     return datetime.fromtimestamp(epoch, tz=timezone.utc).astimezone(tz).strftime("%d %b %Y %H:%M")
 
 
-def build_message(name, tf, sig, candles, tf_seconds, tz, tzname):
+def build_message(name, tf, sig, tf_seconds, tz, tzname):
     buy = sig["side"] == "BUY"
     emoji = "\U0001F7E2" if buy else "\U0001F534"
     zone = "Rally-Base-Drop high" if buy else "Drop-Base-Rally low"
     way = "above" if buy else "below"
-    close_time = fmt_time(candles[sig["idx"]]["t"] + tf_seconds, tz)
-    levels = sig.get("levels") or [sig["level"]]
-    lvl_text = ", ".join(fmt_price(x) for x in levels)
-    if len(levels) > 1:
-        lvl_text += " (%d zones)" % len(levels)
-    return "%s %s | %s %s\nBreak %s %s (%s)\nCandle closed: %s %s" % (
-        emoji, sig["side"], name, tf, way, lvl_text, zone, close_time, tzname)
+    return "%s %s | %s %s\nBreak %s %s (%s)\nConfirmed: %s %s" % (
+        emoji, sig["side"], name, tf, way, fmt_price(sig["level"]), zone, fmt_time(sig["time"], tz), tzname)
 
 
 def send_telegram(token, chat_id, text):
@@ -315,16 +337,49 @@ def send_telegram(token, chat_id, text):
 
 
 # ───────────────────────── main ─────────────────────────
-def load_pair_candles(pair, cfg, now):
+def load_tf(symbol, tf, cfg, now, cache):
+    """Candles of one time frame (4h is built from 1h, 45m from 15m). Includes the forming candle."""
+    interval, rng = YAHOO[tf]
+    k = (symbol, interval)
+    if k not in cache:
+        cache[k] = fetch_yahoo(symbol, interval, rng)
+    raw = cache[k]
+    if tf == "4h":
+        raw = resample(raw, TF_SECONDS[tf], int(cfg.get("resample_offset_hours", 1) * 3600))
+    if tf == "45m":
+        raw = resample(raw, TF_SECONDS[tf], int(cfg.get("offset_45m_minutes", 0) * 60))
+    return raw
+
+
+def load_pair(pair, cfg, now, cache):
     tf = pair["timeframe"]
     if tf not in TF_SECONDS:
         raise RuntimeError("unsupported timeframe %s (use one of %s)" % (tf, ", ".join(TF_SECONDS)))
-    interval, rng = YAHOO[tf]
-    raw = fetch_yahoo(pair["symbol"], interval, rng)
     tf_sec = TF_SECONDS[tf]
-    if tf == "4h":
-        raw = resample(raw, tf_sec, int(cfg.get("resample_offset_hours", 1) * 3600))
-    return completed_only(raw, tf_sec, now), tf_sec
+    raw = load_tf(pair["symbol"], tf, cfg, now, cache)
+    partial = bool(raw) and raw[-1]["t"] + tf_sec > now
+    ltf = []
+    if cfg.get("use_lower_tf", True):
+        for lt in LOWER_TF.get(tf, []):
+            ltf.append((completed_only(load_tf(pair["symbol"], lt, cfg, now, cache), TF_SECONDS[lt], now), TF_SECONDS[lt]))
+    return raw, tf_sec, partial, ltf
+
+
+STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "state.json")
+
+
+def load_state():
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def save_state(sent, now):
+    keep = {k: v for k, v in sent.items() if now - v < 4 * 86400}
+    with open(STATE_FILE, "w", encoding="utf-8") as f:
+        json.dump(keep, f, indent=0)
 
 
 def main():
@@ -352,44 +407,50 @@ def main():
         return 0
 
     now = int(time.time())
-    window = int(cfg.get("alert_window_minutes", 55) * 60)
+    lookback = int(cfg.get("alert_lookback_minutes", 180) * 60)
+    sent = load_state()
+    cache = {}
     params = {
         "min_body_pct": cfg.get("min_body_pct", 50),
         "max_base": cfg.get("max_base", 6),
         "base_inside": cfg.get("base_inside", True),
         "strict_baseless": cfg.get("strict_baseless", False),
-        "signal_on": cfg.get("signal_on", "close"),
+        "use_own_close": cfg.get("use_own_close", True),
+        "wait_bars": cfg.get("wait_bars", 3),
         "max_age_bars": cfg.get("max_age_bars", 300),
+        "use_ltf": cfg.get("use_lower_tf", True),
     }
     failures = 0
     for pair in cfg["pairs"]:
         label = "%s %s" % (pair["name"], pair["timeframe"])
         try:
-            candles, tf_sec = load_pair_candles(pair, cfg, now)
-            signals, open_zones = scan(candles, params)
+            candles, tf_sec, partial, ltf = load_pair(pair, cfg, now, cache)
+            signals, open_zones = scan(candles, params, ltf, tf_sec, partial)
         except Exception as e:  # noqa: BLE001
             print("ERROR %s: %s" % (label, e))
             failures += 1
             continue
-        last_close = fmt_time(candles[-1]["t"] + tf_sec, tz)
-        print("%s: %d closed candles, last closed %s %s, %d open zones, %d signals in data"
-              % (label, len(candles), last_close, tzname, open_zones, len(signals)))
+        print("%s: %d candles, %d open zones, %d signals in data"
+              % (label, len(candles), open_zones, len(signals)))
 
         if args.mode == "history":
             for s in signals:
                 if s["idx"] >= len(candles) - args.history_bars:
-                    print("   %s at candle closing %s %s  level %s" % (
-                        s["side"], fmt_time(candles[s["idx"]]["t"] + tf_sec, tz), tzname, fmt_price(s["level"])))
+                    print("   %s confirmed %s %s  level %s" % (
+                        s["side"], fmt_time(s["time"], tz), tzname, fmt_price(s["level"])))
             continue
 
-        for s in pick_alerts(signals, candles, tf_sec, now, window):
-            msg = build_message(pair["name"], pair["timeframe"], s, candles, tf_sec, tz, tzname)
+        for s in pick_alerts(signals, now, lookback, sent, pair["name"], pair["timeframe"]):
+            msg = build_message(pair["name"], pair["timeframe"], s, tf_sec, tz, tzname)
             print("ALERT:\n" + msg)
             try:
                 send_telegram(token, chat_id, msg)
+                sent[s["key"]] = s["time"]
             except Exception as e:  # noqa: BLE001
                 print("ERROR sending Telegram message for %s: %s" % (label, e))
                 failures += 1
+    if args.mode == "run":
+        save_state(sent, now)
     return 1 if failures else 0
 
 
