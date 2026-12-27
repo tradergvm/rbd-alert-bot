@@ -30,7 +30,7 @@ import yfinance as yf
 
 # ---------------------------------------------------------------- settings
 # Name shown in alerts -> Yahoo Finance symbol.
-# If XAUUSD=X gives bad or missing data, try "GC=F" (gold futures).
+# Gold uses spot gold (XAUUSD=X). If it gives bad or missing data, change it to "GC=F" (gold futures).
 SYMBOLS = {"XAUUSD": "XAUUSD=X", "EURUSD": "EURUSD=X"}
 DECIMALS = {"XAUUSD": 2, "EURUSD": 5}
 
