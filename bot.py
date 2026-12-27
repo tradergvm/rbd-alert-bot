@@ -7,12 +7,17 @@ Patterns (same rules as the Pine script):
   Bear CCR   : prev red,   high > prev high, red candle
   Bull CCR   : prev green, low < prev low,   green candle
 
-Alerts are sent to Telegram 5 minutes before the candle closes and/or just after it closes.
-Run it every 5 minutes (see rejection_alert.yml).
+Alerts go to Telegram 5 minutes before the candle closes and/or just after it closes.
+Run it every 5 minutes (see bot.yml).
 
-Secrets needed: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
+Usage:
+  python bot.py --mode run     normal check (default)
+  python bot.py --mode test    send a test message to Telegram
+
+Secrets needed: TELEGRAM_TOKEN, TELEGRAM_CHAT_ID
 """
 
+import argparse
 import json
 import os
 import sys
@@ -27,6 +32,7 @@ import yfinance as yf
 # Name shown in alerts -> Yahoo Finance symbol.
 # If XAUUSD=X gives bad or missing data, try "GC=F" (gold futures).
 SYMBOLS = {"XAUUSD": "XAUUSD=X", "EURUSD": "EURUSD=X"}
+DECIMALS = {"XAUUSD": 2, "EURUSD": 5}
 
 # Timeframe label -> candle length in hours
 TIMEFRAMES = {"3H": 3, "4H": 4, "1D": 24}
@@ -90,11 +96,13 @@ def resample_candles(df, hours):
 
 # ---------------------------------------------------------------- state and telegram
 def load_state():
+    """Return the list of alerts already sent. Anything that is not a list (e.g. the old bot's file) is ignored."""
     try:
         with open(STATE_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
+            data = json.load(f)
     except (FileNotFoundError, json.JSONDecodeError):
         return []
+    return data if isinstance(data, list) else []
 
 
 def save_state(keys):
@@ -103,10 +111,10 @@ def save_state(keys):
 
 
 def send_telegram(text):
-    token = os.environ.get("TELEGRAM_BOT_TOKEN")
+    token = os.environ.get("TELEGRAM_TOKEN") or os.environ.get("TELEGRAM_BOT_TOKEN")
     chat_id = os.environ.get("TELEGRAM_CHAT_ID")
     if not token or not chat_id:
-        print("Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID")
+        print("Missing TELEGRAM_TOKEN or TELEGRAM_CHAT_ID")
         sys.exit(1)
     r = requests.post(
         f"https://api.telegram.org/bot{token}/sendMessage",
@@ -117,7 +125,7 @@ def send_telegram(text):
 
 
 # ---------------------------------------------------------------- main
-def main():
+def run_check():
     now_ny = datetime.now(NY).replace(tzinfo=None)
     now = pd.Timestamp(now_ny) - pd.Timedelta(hours=DAY_START_NY_HOUR)  # shifted clock
     minute_of_day = now.hour * 60 + now.minute
@@ -133,12 +141,13 @@ def main():
         if ALERT_MODE in ("after_close", "both") and mod <= AFTER_MIN:
             jobs.append((label, hours, "after", cur_start - pd.Timedelta(hours=hours)))
 
+    state = load_state()
+
     if not jobs:
         print("No candle close nearby, nothing to do.")
-        save_state(load_state())
+        save_state(state)
         return
 
-    state = load_state()
     sent = set(state)
 
     for name, yf_symbol in SYMBOLS.items():
@@ -166,18 +175,30 @@ def main():
             if key in sent:
                 continue
 
-            price = bars.iloc[pos]["Close"]
+            price = f"{bars.iloc[pos]['Close']:.{DECIMALS.get(name, 5)}f}"
             icon = "🟢" if pat in ("Sweep Buy", "Bull CCR") else "🔴"
             if kind == "before":
                 when = f"{BEFORE_MIN} min before candle close (candle can still change)"
             else:
                 when = "candle closed"
-            send_telegram(f"{icon} {name} {label} | {pat}\n{when}\nPrice: {price:.5f}".rstrip("0").rstrip("."))
+            send_telegram(f"{icon} {name} {label} | {pat}\n{when}\nPrice: {price}")
             print("Sent:", key)
             state.append(key)
             sent.add(key)
 
     save_state(state)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--mode", default="run", choices=["run", "test"])
+    args = parser.parse_args()
+
+    if args.mode == "test":
+        send_telegram("✅ Test message: CCR & Sweep alert bot is working.")
+        print("Test message sent.")
+        return
+    run_check()
 
 
 if __name__ == "__main__":
